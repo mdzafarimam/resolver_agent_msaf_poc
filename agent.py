@@ -2,11 +2,13 @@
 using dynamic csv/json/xml lookup tools, via the Microsoft Agent Framework.
 """
 
-from __future__ import annotations
+import uuid
 
 from agent_framework import Agent
 from agent_framework.openai import OpenAIChatCompletionClient
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, convert_to_messages
 from langgraph.func import entrypoint, task
+from typing_extensions import TypedDict
 
 from config import config
 from resolver_core.tools import (
@@ -99,19 +101,54 @@ async def run_resolver(prompt: str) -> str:
     return str(result)
 
 
+class ResolverInput(TypedDict, total=False):
+    # Studio's chat sends "messages". Scripts can send {"text": "..."} instead.
+    messages: list[AnyMessage]
+    text: str
+
+
+class ResolverOutput(TypedDict):
+    messages: list[AnyMessage]
+    reply: str
+
+
+def _new_text(inputs) -> str:
+    """The user's latest sentence, from "messages", "text", or a plain string."""
+    if isinstance(inputs, str):
+        return inputs
+    inputs = inputs or {}
+    if inputs.get("text"):
+        return inputs["text"]
+    if inputs.get("messages"):
+        last = convert_to_messages(inputs["messages"])[-1]
+        return last.text() if callable(getattr(last, "text", None)) else str(last.content)
+    raise ValueError(
+        'Send {"messages": [{"role": "user", "content": "<sentence>"}]} or {"text": "<sentence>"}.'
+    )
+
+
+def _as_messages(turns: list[dict]) -> list[AnyMessage]:
+    cls = {"user": HumanMessage, "assistant": AIMessage}
+    return [cls[t["role"]](content=t["text"], id=t.get("id")) for t in turns]
+
+
 @entrypoint()
-async def resolver(inputs: dict, previous: list[dict] | None = None):
-    """Input: {"text": "Price of sku P-200 is {product_price}"}."""
+async def resolver(
+    inputs: ResolverInput, previous: list[dict] | None = None
+) -> entrypoint.final[ResolverOutput, list[dict]]:
+    """Input: {"messages": [{"role": "user", "content": "Price of sku P-200 is {product_price}"}]}."""
     history = previous or []
-    turns = history + [{"role": "user", "text": inputs["text"]}]
+    text = _new_text(inputs)
+    turns = history + [{"role": "user", "text": text, "id": str(uuid.uuid4())}]
     # A follow-up answer (e.g. a missing employee id) is sent with the earlier
     # turns, the job agent.create_session() does in main.py.
     if history:
         prompt = "\n".join(f"{t['role']}: {t['text']}" for t in turns)
     else:
-        prompt = inputs["text"]
+        prompt = text
     reply = await run_resolver(prompt)
+    turns = turns + [{"role": "assistant", "text": reply, "id": str(uuid.uuid4())}]
     return entrypoint.final(
-        value={"reply": reply},
-        save=turns + [{"role": "assistant", "text": reply}],
+        value={"messages": _as_messages(turns), "reply": reply},
+        save=turns,
     )
